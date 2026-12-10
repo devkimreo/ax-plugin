@@ -164,11 +164,14 @@ def browser_login():
     if idp:
         q["identity_provider"] = idp
     url = domain + "/oauth2/authorize?" + urllib.parse.urlencode(q)
-    print("브라우저에서 회사 로그인 화면이 열립니다. 로그인하면 자동으로 돌아옵니다.", file=sys.stderr)
     if os.environ.get("AX_LOGIN_NO_BROWSER"):
+        # 브라우저를 열지 않는다: 주소만 알려 주고, 본인 계정이 로그인된 브라우저에서 열게 한다
+        print("아래 주소를 본인 계정이 로그인된 브라우저에서 여세요(5분 안에). 로그인하면 자동으로 돌아옵니다.", file=sys.stderr)
         print("LOGIN_URL=" + url, file=sys.stderr)
-    elif not webbrowser.open(url):
-        print("브라우저가 열리지 않으면 아래 주소를 직접 열어 주세요:\n" + url, file=sys.stderr)
+    else:
+        print("브라우저에서 회사 로그인 화면이 열립니다. 로그인하면 자동으로 돌아옵니다.", file=sys.stderr)
+        if not webbrowser.open(url):
+            print("브라우저가 열리지 않으면 아래 주소를 직접 열어 주세요:\n" + url, file=sys.stderr)
     server.timeout = 1
     t0 = time.time()
     while "code" not in result and "error" not in result and time.time() - t0 < 300:

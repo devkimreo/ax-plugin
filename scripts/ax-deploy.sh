@@ -20,7 +20,7 @@ payload=$(mktemp); trap 'rm -f "$payload" "$API_STATUS_FILE"' EXIT
 pyx - "$dir" "$payload" "${AX_DEPLOY_MESSAGE:-deploy from ax-deploy}" "${AX_FORCE:-}" <<'PY'
 import base64, fnmatch, json, os, sys
 root, out, msg, force = sys.argv[1:5]
-SKIP_DIRS = {"node_modules", ".git", "dist", ".next"}   # .next 는 화면 도구의 빌드 결과(서버가 다시 빌드한다)
+SKIP_DIRS = {"node_modules", ".git", "dist", ".next", ".claude"}   # .next 는 화면 도구의 빌드 결과(서버가 다시 빌드한다). .claude 는 내 컴퓨터의 Claude Code 개인 설정(허용 명령 등)이라 서버에 올리지 않는다
 def skip_file(n):
     if n in (".DS_Store", ".ax-sync") or fnmatch.fnmatch(n, "*.log") or fnmatch.fnmatch(n, "*.tsbuildinfo"):
         return True

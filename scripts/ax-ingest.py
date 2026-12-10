@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""세션 원문을 회사 수집 API로 보낸다(관리되는 Claude Code 연동).
-- session-end: 훅 입력(JSON)의 transcript_path 파일을 읽어 보낸다. 실패하면 ~/.ax/queue에 쌓는다.
+"""세션 원문과 토큰 사용량을 회사 수집 API로 보낸다(관리되는 Claude Code 연동).
+- session-end: 훅 입력(JSON)의 transcript_path 파일을 읽어 (1) 토큰 사용량(kind=usage)과 (2) 대화 원문(kind=transcript)을 보낸다.
+  사용량에는 대화 문장·도구 입력/출력·파일 경로를 넣지 않는다(토큰 수, 모델, 요청 ID, 시각, 세션 ID, 도구 ID만).
+  실패하면 ~/.ax/queue에 쌓는다.
 - flush: 쌓인 실패분을 다시 보낸다(재전송은 서버가 중복을 걸러 낸다).
 주소: 환경 변수 AX_INGEST_URL > AX_API_URL > .claude-plugin/config.json 의 api_url.
 토큰: 환경 변수 AX_INGEST_TOKEN > ax-login.py가 ~/.ax/credentials 에 저장한 토큰(만료 임박 시 자동 갱신).
 둘 중 하나라도 없으면 아무것도 하지 않는다(훅이 세션을 막지 않는다).
 """
-import json, os, sys, time, hashlib, pathlib, urllib.request
+import json, os, re, sys, time, hashlib, pathlib, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -54,6 +56,91 @@ def enqueue(payload):
     (QUEUE / name).write_text(json.dumps(payload))
 
 
+USAGE_BATCH = 200  # 한 번에 보낼 usage 이벤트 수(서버 요청 본문 상한 5MB보다 훨씬 작게. 이벤트 하나는 약 0.4KB)
+_TOOL_ID_RE = re.compile(r"^ax-[a-z0-9-]{2,40}$")
+_FIELDS = (("input_tokens", "input_tokens"), ("output_tokens", "output_tokens"),
+           ("cache_read_input_tokens", "cache_read_tokens"), ("cache_creation_input_tokens", "cache_creation_tokens"))
+
+
+def _int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+def guess_tool_id(cwd):
+    """작업 폴더 이름이 ax- 로 시작하고 그 안에 ax-tool.json 이 있으면 폴더 이름을 tool_id 로 쓴다. 아니면 None."""
+    try:
+        if not cwd:
+            return None
+        p = pathlib.Path(cwd)
+        if _TOOL_ID_RE.match(p.name) and (p / "ax-tool.json").is_file():
+            return p.name
+    except Exception:
+        pass
+    return None
+
+
+def extract_usage(lines, session_id=None, default_cwd=None):
+    """Claude Code 세션 기록(JSONL 줄 목록)에서 usage 이벤트 목록을 뽑는다.
+    - 같은 요청이 기록에 여러 줄로 나뉘어 나오며(내용 블록마다 한 줄) 각 줄에 같은 message.usage 가 반복되거나 점증한다.
+      그래서 요청 ID(requestId, 없으면 message.id)당 한 번만 보내고, 값이 줄마다 다르면 필드별 최댓값을 쓴다
+      (토큰 수는 한 요청 안에서 줄어들지 않으므로 최댓값이 최종 값이다. 실제 기록에서도 같은 요청의 줄은 값이 같았다).
+    - model 이 <synthetic> 인 가짜 메시지, usage 가 없거나 모두 0 인 줄, 깨진 JSON 줄은 건너뛴다.
+    - 대화 텍스트·도구 입력/출력·파일 경로는 읽지도 내보내지도 않는다. cwd 는 tool_id 추정에만 쓰고 버린다."""
+    by_req = {}
+    order = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("type") != "assistant":
+            continue
+        m = d.get("message")
+        if not isinstance(m, dict):
+            continue
+        u = m.get("usage")
+        model = m.get("model")
+        if not isinstance(u, dict) or not isinstance(model, str) or not model or model.startswith("<synthetic"):
+            continue
+        rid = d.get("requestId") or m.get("id")
+        if not isinstance(rid, str) or not rid:
+            continue
+        vals = {dst: _int(u.get(src)) for src, dst in _FIELDS}
+        if not any(vals.values()):
+            continue
+        cur = by_req.get(rid)
+        if cur is None:
+            cwd = d.get("cwd") if isinstance(d.get("cwd"), str) else default_cwd
+            cur = by_req[rid] = {"provider": "anthropic", "provider_request_id": rid, "model": model,
+                                 "session_id": d.get("sessionId") if isinstance(d.get("sessionId"), str) else session_id,
+                                 "purpose": "claude_code", "occurred_at": d.get("timestamp") if isinstance(d.get("timestamp"), str) else None,
+                                 "_cwd": cwd, **{k: 0 for k in vals}}
+            order.append(rid)
+        for k, v in vals.items():
+            cur[k] = max(cur[k], v)
+    out, tool_cache = [], {}
+    for rid in order:
+        e = by_req[rid]
+        cwd = e.pop("_cwd")
+        if cwd not in tool_cache:
+            tool_cache[cwd] = guess_tool_id(cwd)
+        if tool_cache[cwd]:
+            e["tool_id"] = tool_cache[cwd]
+        if not e.get("session_id"):
+            continue  # 서버가 session_id 없는 이벤트를 거절한다
+        if not e.get("occurred_at"):
+            e.pop("occurred_at", None)
+        e["kind"] = "usage"
+        e["cost_usd"] = 0  # 비용 계산 미구현(서버에도 가격표 계산이 없음). 토큰 수만 정확히 쌓는다.
+        out.append(e)
+    return out
+
+
+def send_or_queue(payload):
+    if post(payload) is None:
+        enqueue(payload)
+
+
 def session_end():
     try:
         data = json.load(sys.stdin)
@@ -61,10 +148,15 @@ def session_end():
         sid = data.get("session_id")
         if not (path and sid and os.path.exists(path)):
             return
-        text = pathlib.Path(path).read_text()
-        payload = {"kind": "transcript", "session_id": sid, "purpose": "build", "text": text}
-        if post(payload) is None:
-            enqueue(payload)
+        text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+        # 사용량 먼저: 원문이 너무 커서 거절돼도 사용량은 쌓이도록 따로 보낸다. 사용량 추출이 실패해도 원문 전송은 계속한다.
+        try:
+            events = extract_usage(text.splitlines(), sid, data.get("cwd"))
+            for i in range(0, len(events), USAGE_BATCH):
+                send_or_queue({"events": events[i:i + USAGE_BATCH]})
+        except Exception:
+            pass
+        send_or_queue({"kind": "transcript", "session_id": sid, "purpose": "build", "text": text})
     except Exception:
         pass
 

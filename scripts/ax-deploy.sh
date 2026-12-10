@@ -59,7 +59,7 @@ case "$st" in
        jget "$resp" commit > "$dir/.ax-sync"   # 다음에 올릴 때 "내가 마지막으로 본 버전"으로 쓴다
        [ -z "$ign" ] || echo "  참고: 회사가 관리하는 파일은 반영되지 않았습니다: $ign" ;;
   409) if [ "$(jget "$resp" error)" = "source_changed" ]; then
-         die "다른 곳(다른 컴퓨터·세션)에서 올린 변경이 있어서 덮어쓰지 않았습니다. 최신 소스를 받아 합친 뒤 다시 배포하세요: ax-pull.sh $id (내 폴더를 그대로 덮어써도 되면 AX_FORCE=1 로 다시 실행)"
+         die "다른 곳(다른 컴퓨터·세션)에서 올린 변경이 있어서, 내 코드로 덮어쓰지 않았습니다. 서버에 있는 도구는 그대로 안전합니다. Claude에게 \"최신 소스 받아서 합쳐 줘\"라고 말하세요."
        fi
        die "$(explain_error "$st" "$resp")" ;;
   413) die "올릴 파일이 너무 큽니다(3.5MB 초과)." ;;
@@ -88,7 +88,16 @@ while [ "$(date +%s)" -lt "$end" ]; do
             fi
             if [ -n "$link" ]; then echo; echo "접속 링크(열리는 것을 확인했습니다): $link"; else echo "아직 접속 주소가 열리지 않았습니다. 잠시 뒤(5분 안에) ax-deploy를 다시 실행하면 주소를 알려 드립니다."; fi
             exit 0 ;;
-      failed) echo >&2; echo "배포에 실패했습니다. 아래 내용을 고친 뒤 다시 배포하세요." >&2; echo "$det" >&2; exit 1 ;;
+      failed) echo >&2; echo "배포에 실패했습니다. 아래 내용을 고친 뒤 다시 배포하세요." >&2; echo "$det" >&2
+              # 한 번이라도 배포에 성공한 도구(상태 active)면 이전 버전이 그대로 열린다고 알려 준다.
+              # 주소(/link)는 배포 여부와 상관없이 계산되므로 판단 기준으로 쓰지 않는다.
+              r=$(api GET "/tools/$id"); tstate=$(jget "$r" status)
+              echo >&2
+              if [ "$tstate" = "active" ]; then
+                prev=$(jget "$(api GET "/tools/$id/link")" link)
+                echo "지금 쓰고 있는 도구는 이전 버전 그대로 열립니다${prev:+: $prev}" >&2
+              else echo "이 도구는 아직 한 번도 배포에 성공하지 않아 열리는 주소가 없습니다. 고친 뒤 다시 배포하세요." >&2; fi
+              exit 1 ;;
     esac
   elif [ "$st" = "401" ]; then die "$(explain_error 401 "$resp")"
   fi

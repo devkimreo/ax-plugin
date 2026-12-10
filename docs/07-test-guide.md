@@ -8,8 +8,8 @@
 2. Claude Code에 이렇게 말합니다.
    > `/plugin marketplace add glowup-rizz-tools/ax-plugin` 을 실행하고, 이어서 `/plugin install ax-agent-kit@ax-agent-kit` 도 실행해 줘
    (Claude Code 입력창에 `/plugin marketplace add glowup-rizz-tools/ax-plugin` 을 직접 쳐도 됩니다.)
-3. 설치가 끝나면 Claude Code를 한 번 다시 시작합니다. 새 버전이 나오면 `/plugin` 에서 업데이트할 수 있습니다.
-4. Claude Code에 **"AX 시작"** 이라고 말합니다. 로그인 안내가 나오면, 안내대로 입력창에 `! bash .../run-py.sh ax-login.py` 줄을 붙여 넣으세요. **브라우저가 열리면** 회사 계정(슬랙)으로 로그인하고, 창을 닫고 Claude Code로 돌아옵니다. 별도 이메일·비밀번호는 필요 없습니다.
+3. 설치가 끝나면 Claude Code를 한 번 다시 시작합니다. 새 버전이 나오면 `/plugin` 에서 업데이트할 수 있습니다(이미 설치했다면 지금 업데이트해 0.2.0 이상인지 확인하세요).
+4. Claude Code에 **"AX 시작"** 이라고 말합니다. 로그인이 필요하면 Claude가 로그인을 실행해 **브라우저가 열립니다.** 회사 계정(슬랙)으로 로그인하고, 창을 닫고 Claude Code로 돌아옵니다. 별도 이메일·비밀번호는 필요 없습니다.
 
 ## 해 볼 일
 1. "**부서 업무에 쓸 간단한 도구를 만들고 싶어**"라고 말하고, 평소 번거로운 일 하나를 설명합니다(예: 회의 메모 정리, 체크리스트, 간단한 계산기).

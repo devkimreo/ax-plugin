@@ -10,6 +10,7 @@ description: 도구 저장소의 이름·담당자·구조·변경 이력 규칙
 - **담당자**: `OWNERS`에 `owner:` 한 줄 이상. 담당자가 없는 도구는 배포되지 않는다. 공동 제작자는 `co-owner:`.
 - **필수 파일**: README, OWNERS, ax-tool.json, CHANGELOG, 환경 변수 예시(이름만), Dockerfile, tsconfig, package-lock, docs/ARCHITECTURE, docs/RUNBOOK, 테스트.
 - **구조**: `src/ui, services, repositories, adapters, domain` + `app.ts, server.ts, config.ts`. 계층 경계는 `standards/02-layer-boundaries.md`.
+- **화면 구조**(화면이 있는 도구만): `src/views, widgets, features, entities, shared`와 `app/`. 규칙은 `standards/04-frontend.md`.
 - **브랜치·변경 이력**: `feat/…`, `fix/…`, PR로 변경, CHANGELOG에 "무엇을·왜" 한 줄.
 - 같은 부서라는 이유로 모든 저장소의 수정 권한을 주지 않는다(저장소별 권한).
 
@@ -25,6 +26,7 @@ description: 도구 저장소의 이름·담당자·구조·변경 이력 규칙
 | R6 | 계층 경계 위반 | 호출을 알맞은 계층으로 옮긴다(ui → services → repositories). 환경 변수는 config에서만 |
 | R7 | 테스트 없음 | `test/*.test.ts` 추가 |
 | R8 | 환경 변수 실파일 커밋 | 지우고 비밀은 플랫폼 주입으로 |
+| R9 | 화면 구조 위반(화면 도구만): 위 층 가져오기, 같은 층 다른 조각 가져오기, 조각 안쪽 파일 직접 가져오기, `api/` 밖 서버 호출, `app/`에 내용, `NEXT_PUBLIC_` 아닌 환경 변수, 허용 안 된 폴더, 조각의 `index.ts` 없음 | 메시지에 나온 파일·줄을 보고 아래 층으로 내리거나 `index.ts`로 가져오게 고친다. 서버 호출은 `api/` 폴더로 옮긴다 |
 
 ## 하지 않는 것
 - 점검을 통과시키려고 CI 단계를 지우거나 점검 스크립트를 약하게 고치지 않는다(표준 위반을 가리는 것이다). 규칙이 현실과 맞지 않으면 개발팀에 예외·개정을 요청한다.

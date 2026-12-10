@@ -7,7 +7,7 @@
 |---|---|---|
 | 언어 | TypeScript(strict) | R4: `tsconfig.json`의 `strict: true`, `npm run typecheck` 통과 |
 | 런타임 | Node.js LTS(지원 중인 22 이상) | R4: `engines.node >= 22` |
-| 웹 | Next.js(화면이 필요한 도구) 또는 위 템플릿의 최소 HTTP 서버 | 도구가 화면을 가지면 Next.js 템플릿을 쓴다(후속 제공) |
+| 웹 | Next.js(화면이 필요한 도구) 또는 위 템플릿의 최소 HTTP 서버 | 도구가 화면을 가지면 Next.js 템플릿(`templates/web`, `ax-create --web`)을 쓴다. 화면 구조 규칙은 [표준 4](04-frontend.md) |
 | DB | PostgreSQL. 도구별 **schema(또는 DB)와 전용 실행 역할** | 레포에 DB 관리자 계정·공용 비밀번호 금지(R8·gitleaks) |
 | 파일 | S3(비공개, 암호화, 서비스별 권한) | 라이브러리는 repositories/adapters에서만(R6) |
 | 컨테이너 | Docker, `node:22` 계열 기반, **비루트 USER**, 원격 `ADD` 금지 | R5 |

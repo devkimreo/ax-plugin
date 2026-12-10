@@ -1,11 +1,12 @@
 // 플랫폼이 관리하는 접근 게이트(보호 파일: 직원이 올린 코드로 바꿀 수 없다).
-// 컨테이너 앞단에서 포트 3000을 받고, 앱(src/server.ts)은 포트 3001에서 따로 띄운다.
+// 컨테이너 앞단에서 포트 3000을 받고, 앱은 포트 3001에서 따로 띄운다(서버 전용 도구는 src/server.ts, 화면 도구는 Next.js server.js).
 // - ALB 로그인(Cognito)은 "로그인했는가"만 확인한다. 이 게이트가 "이 도구를 열 수 있는 사람인가"를 확인한다.
 // - 신원은 ALB가 붙이는 x-amzn-oidc-data(ES256 JWT)에서 읽는다. 서명·발급 ALB(signer)·만료를 확인하고
 //   claims.email 이 env AX_TOOL_ALLOWED(쉼표 목록, 수집 서버가 배포 때 넣어 준다)에 있을 때만 앱으로 넘긴다.
 // - 설정이 비어 있으면(AX_ALB_ARN, AX_TOOL_ALLOWED) 닫힌 채로 403이다(안전한 쪽).
 // - 앱에는 검증된 이메일을 x-ax-user 헤더로만 알린다. 방문자의 x-amzn-oidc-* 헤더(액세스 토큰 포함)는 넘기지 않는다.
 // 의존성 없음(Node 22 표준 모듈만).
+import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -102,7 +103,11 @@ export function createGate({ env = process.env, fetchPem = defaultFetchPem, now 
 // 직접 실행할 때만: 앱을 자식으로 띄우고 준비되면 요청을 받는다.
 async function main() {
   const gate = createGate();
-  const child = spawn(process.execPath, ['--experimental-strip-types', 'src/server.ts'], { env: { ...process.env, PORT: String(APP_PORT) }, stdio: 'inherit' });
+  // 앱 실행 방식: 화면 도구(Next.js standalone 빌드)는 server.js, 서버 전용 도구는 src/server.ts.
+  // Next 는 HOSTNAME 환경 변수(쿠버네티스에서는 파드 이름)로 주소를 잡으므로, 게이트가 접속하는 127.0.0.1 로 고정한다.
+  const nextServer = fs.existsSync('server.js');
+  const appArgs = nextServer ? ['server.js'] : ['--experimental-strip-types', 'src/server.ts'];
+  const child = spawn(process.execPath, appArgs, { env: { ...process.env, PORT: String(APP_PORT), ...(nextServer ? { HOSTNAME: '127.0.0.1' } : {}) }, stdio: 'inherit' });
   const server = http.createServer((req, res) => { gate.handler(req, res).catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); }); });
   let stopping = false;
   const stop = (sig) => { if (stopping) return; stopping = true; child.kill(sig); server.close(); setTimeout(() => process.exit(0), 5000).unref(); };

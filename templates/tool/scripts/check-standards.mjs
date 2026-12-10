@@ -1,5 +1,5 @@
 // 개발팀 표준 점검: 인계 가능한 구조·기술 스택·계층 경계를 자동으로 확인한다. 위반이 있으면 종료 코드 1(CI 실패 → 배포 안 됨).
-// 규칙 문서: ax-agent-kit 저장소 standards/ (01 기술 스택, 02 계층 경계, 03 인계 가능 구조)
+// 규칙 문서: ax-plugin 저장소 standards/ (01 기술 스택, 02 계층 경계, 03 인계 가능 구조, 04 화면 구조)
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -51,7 +51,9 @@ if (exists('tsconfig.json')) {
 // R5 컨테이너
 if (exists('Dockerfile')) {
   const d = read('Dockerfile');
-  if (!/^FROM\s+node:22(\.\d+)*(-[a-z0-9.]+)?\s*$/m.test(d)) bad('R5', 'Dockerfile 기반 이미지는 node:22 계열(latest 금지)이어야 합니다');
+  // 다단계 빌드의 단계 이름(FROM node:22-alpine AS build)은 허용한다. 모든 FROM 줄이 node:22 계열이어야 한다.
+  const froms = d.split('\n').filter((l) => /^FROM\s/i.test(l));
+  if (froms.length === 0 || !froms.every((l) => /^FROM\s+node:22(\.\d+)*(-[a-z0-9.]+)?(\s+AS\s+\w+)?\s*$/i.test(l.trim()))) bad('R5', 'Dockerfile 기반 이미지는 node:22 계열(latest 금지)이어야 합니다');
   if (!/^USER\s+(?!root\b)\S+/m.test(d)) bad('R5', 'Dockerfile에 비루트 USER가 필요합니다');
   if (/^ADD\s+https?:/m.test(d)) bad('R5', 'Dockerfile에서 원격 ADD 금지');
 }
@@ -69,6 +71,11 @@ function walk(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
 }
 const src = path.join(root, 'src');
+// 화면(프론트엔드) 도구: 루트에 app/ 이 있거나 src 아래 화면 층 폴더가 하나라도 있으면 R9 를 점검한다.
+const FE_RANK = { shared: 0, entities: 1, features: 2, widgets: 3, views: 4 };   // 위(큰 수)에서 아래(작은 수)로만 가져올 수 있다
+const FE_LAYERS = Object.keys(FE_RANK);
+const SLICED = ['views', 'widgets', 'features', 'entities'];                      // 조각(slice) 폴더를 두는 층. shared 는 구역(segment)만 둔다
+const isScreen = fs.existsSync(path.join(root, 'app')) || FE_LAYERS.some((l) => fs.existsSync(path.join(src, l)));
 if (fs.existsSync(src)) {
   for (const file of walk(src).filter((f) => /\.(ts|tsx|js|mjs)$/.test(f))) {
     const rel = path.relative(src, file);
@@ -76,7 +83,11 @@ if (fs.existsSync(src)) {
     const text = fs.readFileSync(file, 'utf8');
     const where = (i) => `src/${rel}:${text.slice(0, i).split('\n').length}`;
     const isRootFile = ['config.ts', 'app.ts', 'server.ts'].includes(rel);
-    if (!isRootFile && !LAYERS[layer]) bad('R6', `src 바로 아래 허용된 계층이 아닙니다: ${rel} (ui, services, repositories, adapters, domain)`);
+    if (isScreen && FE_LAYERS.includes(layer)) continue;   // 화면 층은 R9 가 점검한다(환경 변수·fetch 규칙이 서버 코드와 다르다)
+    if (!isRootFile && !LAYERS[layer]) {
+      if (isScreen) bad('R9', `src 바로 아래 허용된 폴더가 아닙니다: ${rel} (화면 층: views, widgets, features, entities, shared / 서버 층: ui, services, repositories, adapters, domain)`);
+      else bad('R6', `src 바로 아래 허용된 계층이 아닙니다: ${rel} (ui, services, repositories, adapters, domain)`);
+    }
     for (const m of text.matchAll(/(?:from|import)\s+['"]([^'"]+)['"]/g)) {
       const spec = m[1];
       if (spec.startsWith('node:')) continue;
@@ -94,6 +105,101 @@ if (fs.existsSync(src)) {
   }
 } else bad('R1', 'src 폴더가 없습니다');
 
+// R9 화면(프론트엔드) 구조: 화면이 있는 도구만. 규칙 문서 standards/04-frontend.md
+// 층 의존 방향(위→아래), 같은 층 다른 조각 금지, 조각은 index 로만 가져오기, 서버 호출은 api 구역, app/ 은 얇게, 비밀값 금지.
+const APP_MAX_LINES = 30;   // app/ 파일 하나에 둘 수 있는 코드 줄 수(빈 줄·주석 제외). 라우트 연결 정도만 허용한다.
+const CODE_FILE = /\.(ts|tsx|js|jsx|mjs)$/;
+const stripComments = (t) => t.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')).replace(/(^|[^:'"`\\])\/\/.*$/gm, '$1');
+const lineOf = (text, i) => text.slice(0, i).split('\n').length;
+const importsOf = (text) => {
+  const out = [];
+  for (const m of text.matchAll(/(?:^|[^\w$.])(?:import|export)\s+(?:type\s+)?(?:[^'";]*?\s+from\s+)?['"]([^'"]+)['"]/g)) out.push({ spec: m[1], index: m.index });
+  for (const m of text.matchAll(/\bimport\(\s*['"]([^'"]+)['"]\s*\)/g)) out.push({ spec: m[1], index: m.index });
+  return out;
+};
+// 가져오기 문자열을 파일 경로로 푼다. 외부 패키지는 null. 상대 경로와 @/ (= src/) 별칭을 모두 해석한다.
+const resolveSpec = (file, spec) => (spec.startsWith('@/') ? path.join(src, spec.slice(2)) : spec.startsWith('.') ? path.resolve(path.dirname(file), spec) : null);
+const stripExt = (n) => n.replace(/\.(ts|tsx|js|jsx|mjs)$/, '');
+const API_CALL = /\bfetch\s*\(|\bXMLHttpRequest\b|\baxios\b/;
+const ENV_ANY = /process\.env/;
+const ENV_NOT_PUBLIC = /process\.env(?!\.NEXT_PUBLIC_[A-Z0-9_]+)/g;
+
+function checkScreen() {
+  // 층 폴더 구조: 조각 폴더 + index 공개 창구
+  for (const layer of SLICED) {
+    const dir = path.join(src, layer);
+    if (!fs.existsSync(dir)) continue;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isDirectory()) { bad('R9', `src/${layer} 바로 아래에는 파일을 두지 않습니다. 조각 폴더(예: src/${layer}/memo/)를 만들고 그 안에 두세요`, `src/${layer}/${e.name}`); continue; }
+      const hasIndex = ['index.ts', 'index.tsx', 'index.js', 'index.mjs'].some((f) => fs.existsSync(path.join(dir, e.name, f)));
+      if (!hasIndex) bad('R9', '조각의 공개 창구 index.ts 가 없습니다. 다른 곳은 이 파일로만 가져옵니다', `src/${layer}/${e.name}`);
+    }
+  }
+  // src 화면 코드
+  for (const layer of FE_LAYERS) {
+    const dir = path.join(src, layer);
+    if (!fs.existsSync(dir)) continue;
+    for (const file of walk(dir).filter((f) => CODE_FILE.test(f) && !/\.test\.[a-z]+$/.test(f))) {
+      const rel = path.relative(src, file);
+      const parts = rel.split(path.sep);
+      const srcSlice = parts[1];
+      const text = stripComments(fs.readFileSync(file, 'utf8'));
+      const where = (i) => `src/${rel}:${lineOf(text, i)}`;
+      for (const { spec, index } of importsOf(text)) {
+        const target = resolveSpec(file, spec);
+        if (!target) continue;
+        const tRel = path.relative(src, target);
+        if (tRel.startsWith('..')) { bad('R9', `src 밖 파일(${spec})을 가져올 수 없습니다`, where(index)); continue; }
+        const tParts = stripExt(tRel).split(path.sep);
+        const tLayer = tParts[0];
+        if (!FE_LAYERS.includes(tLayer)) continue;   // 서버 코드 가져오기는 표준 2(R6)와 화면 규칙 밖
+        if (FE_RANK[tLayer] > FE_RANK[layer]) { bad('R9', `위 층을 가져올 수 없습니다: ${layer} → ${tLayer}. 가져오는 방향은 views → widgets → features → entities → shared(위에서 아래)뿐입니다`, where(index)); continue; }
+        if (tLayer === 'shared') continue;           // shared 는 조각 없이 구역(api, config, ui, lib)만 있다
+        const tSlice = tParts[1];
+        if (!tSlice) { bad('R9', `${tLayer} 는 조각 이름까지 적어 가져오세요(예: @/${tLayer}/이름)`, where(index)); continue; }
+        if (tLayer === layer && tSlice === srcSlice) continue;                      // 같은 조각 안
+        if (tLayer === layer) { bad('R9', `같은 층의 다른 조각을 가져올 수 없습니다: ${layer}/${srcSlice} → ${tLayer}/${tSlice}. 공통으로 쓸 것은 아래 층(entities, shared)으로 내리세요`, where(index)); continue; }
+        const inner = tParts.slice(2);
+        if (inner.length > 0 && !(inner.length === 1 && inner[0] === 'index')) bad('R9', `조각 안쪽 파일을 직접 가져올 수 없습니다(${spec}). @/${tLayer}/${tSlice} (index.ts)로 가져오세요`, where(index));
+      }
+      if (API_CALL.test(text)) {
+        const inApi = layer === 'shared' ? parts[1] === 'api' : parts[2] === 'api';
+        if (!inApi) bad('R9', '서버 호출(fetch, axios 등)은 api 구역(shared/api 또는 <층>/<조각>/api)에서만 할 수 있습니다', where(text.search(API_CALL)));
+      }
+      for (const m of text.matchAll(ENV_NOT_PUBLIC)) bad('R9', '화면 코드는 NEXT_PUBLIC_ 로 시작하는 환경 변수만 읽을 수 있습니다(비밀값 금지)', where(m.index));
+      if (ENV_ANY.test(text) && !(layer === 'shared' && parts[1] === 'config')) bad('R9', '환경 변수는 src/shared/config 에서만 읽을 수 있습니다', `src/${rel}`);
+    }
+  }
+  // app/ (Next.js 라우팅): 얇게. 화면은 src/views 에서 가져와 내보내기만 한다. 서버 라우트(route.ts)는 src/ui 를 연결만 한다.
+  const appDir = path.join(root, 'app');
+  if (fs.existsSync(appDir)) {
+    for (const file of walk(appDir).filter((f) => CODE_FILE.test(f))) {
+      const rel = path.relative(root, file);
+      const isRoute = /(^|[\\/])route\.(ts|js|mjs)$/.test(rel);
+      const text = stripComments(fs.readFileSync(file, 'utf8'));
+      const where = (i) => `${rel}:${lineOf(text, i)}`;
+      const lines = text.split('\n').filter((l) => l.trim()).length;
+      if (lines > APP_MAX_LINES) bad('R9', `app/ 파일은 ${APP_MAX_LINES}줄 이하여야 합니다(${lines}줄). 내용은 src/views(화면) 또는 src/ui(서버 응답)로 옮기고 여기서는 연결만 하세요`, rel);
+      for (const { spec, index } of importsOf(text)) {
+        if (/\.(css|scss)$/.test(spec)) continue;
+        const target = resolveSpec(file, spec);
+        if (target === null && spec.startsWith('.')) continue;
+        if (target === null) {
+          if (!/^(next|react)(\/|$)/.test(spec)) bad('R9', `app/ 에서는 next, react 와 src/views 만 가져올 수 있습니다(${spec})`, where(index));
+          continue;
+        }
+        const tParts = stripExt(path.relative(src, target)).split(path.sep);
+        if (isRoute && (tParts[0] === 'ui' || (tParts.length === 1 && tParts[0] === 'app'))) continue;   // 서버 라우트: src/ui 와 조립(src/app.ts)만
+        if (!isRoute && tParts[0] === 'views' && tParts[1] && (tParts.length === 2 || (tParts.length === 3 && tParts[2] === 'index'))) continue;
+        bad('R9', isRoute ? `서버 라우트에서는 src/ui 와 src/app.ts 만 가져올 수 있습니다(${spec})` : `app/ 에서는 src/views 의 조각만 가져올 수 있습니다(${spec}). 예: @/views/home`, where(index));
+      }
+      if (API_CALL.test(text)) bad('R9', 'app/ 에서 서버 호출(fetch, axios 등)을 하지 않습니다. api 구역으로 옮기세요', rel);
+      if (ENV_ANY.test(text)) bad('R9', 'app/ 에서 환경 변수를 읽지 않습니다. 비밀값은 서버 코드(src/config.ts)에서만 읽습니다', rel);
+    }
+  }
+}
+if (isScreen) checkScreen();
+
 // R7 테스트
 const testDir = path.join(root, 'test');
 if (!fs.existsSync(testDir) || walk(testDir).filter((f) => /\.test\.(ts|js|mjs)$/.test(f)).length === 0) bad('R7', '테스트 파일(test/*.test.ts)이 한 개 이상 필요합니다');
@@ -105,4 +211,4 @@ if (violations.length) {
   console.error(`표준 위반 ${violations.length}건:\n` + violations.map((v) => ' - ' + v).join('\n'));
   process.exit(1);
 }
-console.log('표준 점검 통과(R1~R8)');
+console.log(`표준 점검 통과(R1~R${isScreen ? 9 : 8})`);

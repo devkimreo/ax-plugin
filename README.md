@@ -26,8 +26,9 @@
 | [기술 스택 규칙](standards/01-tech-stack.md) | TypeScript, Node LTS, PostgreSQL, S3, Docker, 버전 고정, 설정·비밀·로그, DB 변경 |
 | [계층 경계 규칙](standards/02-layer-boundaries.md) | ui → services → repositories → domain, 금지 규칙, 데이터 접근 원칙 |
 | [인계 가능한 구조](standards/03-handover-ready.md) | 필수 파일, 담당자, 인계·보관 절차 |
+| [화면(프론트엔드) 구조](standards/04-frontend.md) | 화면이 있는 도구만: Next.js, 화면 폴더의 층과 가져오기 규칙(FSD 최소판), 서버 호출·환경 변수 규칙 |
 
-도구가 개발팀으로 넘어와도 코드 구조 때문에 막히지 않게 하는 최소 규칙입니다. 위반하면 CI의 표준 점검(R1~R8)이 실패해 배포되지 않습니다.
+도구가 개발팀으로 넘어와도 코드 구조 때문에 막히지 않게 하는 최소 규칙입니다. 위반하면 CI의 표준 점검(R1~R8, 화면이 있는 도구는 R9까지)이 실패해 배포되지 않습니다.
 
 ## 꼭 알아 둘 것
 - 스킬은 **안내 수단**입니다. 권한·비용·배포 제한은 서버가 집행합니다. 스킬을 고쳐도 회사 권한은 늘어나지 않습니다.

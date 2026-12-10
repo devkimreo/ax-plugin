@@ -1,0 +1,17 @@
+{
+  "name": "ax-agent-kit",
+  "owner": {
+    "name": "GLOW UP RIZZ 개발팀"
+  },
+  "metadata": {
+    "description": "AX 공통 플랫폼 회사 스킬 모음(시험 v0.1)"
+  },
+  "plugins": [
+    {
+      "name": "ax-agent-kit",
+      "source": "./",
+      "description": "AX 도구 만들기·배포·사용량 확인과 대화 원문 수집 연동(시험 v0.1)",
+      "version": "0.1.0"
+    }
+  ]
+}

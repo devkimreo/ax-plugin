@@ -1,0 +1,19 @@
+# 1. 설치
+
+필요한 것은 **Claude Code**와 **회사 계정**뿐입니다. GitHub 계정, 개발 도구, AWS 설정은 필요 없습니다.
+
+## 3단계
+1. **Claude Code 설치** — 이미 쓰고 있다면 최신 버전인지만 확인하세요.
+2. **플러그인 추가** — Claude Code 안에서 아래 두 줄을 차례로 입력합니다.
+   ```
+   /plugin marketplace add glowup-rizz-tools/ax-plugin
+   /plugin install ax-agent-kit@ax-agent-kit
+   ```
+   설치가 끝나면 Claude Code를 다시 시작합니다. `/plugin`에서 `ax-agent-kit`이 켜져 있는지 확인하세요.
+3. **로그인** — Claude Code에 "AX 시작"이라고 말하면 안내가 나옵니다. 회사 이메일과 비밀번호를 한 번 입력하면 끝입니다([로그인](02-login-and-setup.md)).
+
+## 업데이트·되돌리기
+- 새 버전은 관리자가 태그로 배포합니다. `/plugin`에서 업데이트하세요.
+- 문제가 있으면 개발팀이 이전 버전으로 되돌립니다.
+
+> 등록 단계에서 접근이 거부되면 [문제 해결](05-troubleshooting.md)을 보세요.

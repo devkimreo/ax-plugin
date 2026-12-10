@@ -1,0 +1,30 @@
+---
+name: ax-repo
+description: 도구 저장소의 이름·담당자·구조·변경 이력 규칙을 안내하고 지키게 한다. 표준 점검(npm run lint) 실패를 고치는 것도 돕는다. "저장소 규칙", "표준 점검 실패", "OWNERS", "ax-repo"라고 하면 쓴다.
+---
+
+# ax-repo — 저장소 규칙과 표준 점검
+
+## 규칙
+- **이름**: `ax-` + 소문자·숫자·하이픈(3~43자). 레포 이름과 `ax-tool.json`의 `tool_id`는 같아야 한다.
+- **담당자**: `OWNERS`에 `owner:` 한 줄 이상. 담당자가 없는 도구는 배포되지 않는다. 공동 제작자는 `co-owner:`.
+- **필수 파일**: README, OWNERS, ax-tool.json, CHANGELOG, 환경 변수 예시(이름만), Dockerfile, tsconfig, package-lock, docs/ARCHITECTURE, docs/RUNBOOK, 테스트.
+- **구조**: `src/ui, services, repositories, adapters, domain` + `app.ts, server.ts, config.ts`. 계층 경계는 `standards/02-layer-boundaries.md`.
+- **브랜치·변경 이력**: `feat/…`, `fix/…`, PR로 변경, CHANGELOG에 "무엇을·왜" 한 줄.
+- 같은 부서라는 이유로 모든 저장소의 수정 권한을 주지 않는다(저장소별 권한).
+
+## 표준 점검(`npm run lint`)이 실패했을 때
+실패 메시지의 규칙 번호로 고친다.
+| 번호 | 의미 | 고치는 방법 |
+|---|---|---|
+| R1 | 필수 파일 없음 | 템플릿에서 해당 파일을 가져와 채운다 |
+| R2 | ax-tool.json 값 비어 있음·TODO·tool_id가 레포 이름과 다름 | 템플릿을 복사한 뒤 도구 정보를 고치지 않은 경우가 대부분이다 |
+| R3 | OWNERS에 담당자 없음 | `owner: <이름/이메일>` 입력 |
+| R4 | 스택 위반(Node 버전, 버전 고정, 금지 패키지, strict) | 버전을 정확히 고정, 지원 LTS 사용 |
+| R5 | Dockerfile 위반(latest, 루트 실행, 원격 ADD) | node:22 계열, `USER node` |
+| R6 | 계층 경계 위반 | 호출을 알맞은 계층으로 옮긴다(ui → services → repositories). 환경 변수는 config에서만 |
+| R7 | 테스트 없음 | `test/*.test.ts` 추가 |
+| R8 | 환경 변수 실파일 커밋 | 지우고 비밀은 플랫폼 주입으로 |
+
+## 하지 않는 것
+- 점검을 통과시키려고 CI 단계를 지우거나 점검 스크립트를 약하게 고치지 않는다(표준 위반을 가리는 것이다). 규칙이 현실과 맞지 않으면 개발팀에 예외·개정을 요청한다.

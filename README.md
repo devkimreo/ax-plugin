@@ -17,7 +17,7 @@
 | 시험 참여(실무자용) | 설치 한 줄 → 로그인 → 도구 만들기·배포 | [시험 참여 안내](docs/07-test-guide.md) |
 
 ## 스킬
-`ax-start`(시작·로그인 확인) · `ax-login`(회사 로그인) · `ax-design`(기능 정의·설계 질문) · `ax-create`(새 도구 만들기) · `ax-repo`(저장소 규칙·표준 점검) · `ax-deploy`(배포 요청 → 링크) · `ax-operate`(사용량 조회·수집 설정) · `ax-handover`(인계·보관)
+`ax-start`(시작·로그인 확인) · `ax-login`(회사 로그인) · `ax-design`(기능 정의·설계 질문) · `ax-create`(새 도구 만들기) · `ax-repo`(저장소 규칙·표준 점검) · `ax-deploy`(배포 요청 → 링크) · `ax-share`(동료와 도구 공유) · `ax-operate`(사용량 조회·수집 설정) · `ax-handover`(인계·보관)
 후속 예정: ax-data, ax-test, ax-connect.
 
 ## 개발팀 표준(모든 도구 공통, CI가 자동 점검)

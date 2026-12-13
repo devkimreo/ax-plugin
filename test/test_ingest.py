@@ -1,9 +1,12 @@
 """ax-ingest.py 의 사용량 추출 단위 시험(합성 데이터만, 서버 연결 없음)."""
-import importlib.util, json, os, pathlib, sys, tempfile, unittest
+import hashlib, importlib.util, json, os, pathlib, sys, tempfile, time, unittest
 
 os.environ["AX_INGEST_URL"] = "http://127.0.0.1:9"   # 연결하지 않는다(주소·토큰만 채워 로그인 조회를 건너뜀)
 os.environ["AX_INGEST_TOKEN"] = "unit-test"
 os.environ["AX_STATE_DIR"] = tempfile.mkdtemp()   # 시험이 진짜 ~/.ax 를 건드리지 않게 한다
+os.environ["AX_QUEUE_DIR"] = tempfile.mkdtemp()
+os.environ["AX_HOME"] = tempfile.mkdtemp()         # 스킬 자동 보관의 기록·안내 파일 위치
+os.environ["AX_CLAUDE_DIR"] = tempfile.mkdtemp()   # 진짜 ~/.claude/skills 를 읽지 않게 한다
 HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("ax_ingest", str(HERE.parent / "scripts" / "ax-ingest.py"))
 ing = importlib.util.module_from_spec(spec)
@@ -31,6 +34,7 @@ def U(i, o, cr=0, cc=0):
 class T(unittest.TestCase):
     def setUp(self):
         ing._down = False
+        os.environ["AX_HOME"], os.environ["AX_CLAUDE_DIR"] = tempfile.mkdtemp(), tempfile.mkdtemp()
         ing.STATE_DIR = pathlib.Path(tempfile.mkdtemp())
         ing.CHUNK_BYTES = 900_000
 
@@ -327,6 +331,271 @@ class T(unittest.TestCase):
             self.assertEqual("\n".join(p["text"] for p in sent).count('"requestId"'), 30)
             self.assertEqual(sent[0]["meta"]["parts"], len(sent))
             self.assertEqual(list(pathlib.Path(q).glob("*.json")), [])      # 모두 보내졌으니 큐가 비었다
+
+
+class Recover(unittest.TestCase):
+    """강제 종료·첫 응답 전 종료로 못 보낸 구간을 다음 세션 시작(flush) 때 마저 보내는지. 합성 데이터만 쓴다."""
+    def setUp(self):
+        ing._down = False
+        self.tmp = tempfile.mkdtemp()
+        os.environ["AX_HOME"], os.environ["AX_CLAUDE_DIR"] = tempfile.mkdtemp(), tempfile.mkdtemp()
+        ing.STATE_DIR = pathlib.Path(self.tmp) / "state"
+        ing.QUEUE = pathlib.Path(self.tmp) / "queue"
+        ing.CHUNK_BYTES = 900_000
+        ing.RECOVER_BUDGET, ing.RECOVER_MAX_SESSIONS = 20, 5
+        self.sent = []
+        ing.post = lambda p: (self.sent.append(p) or {"ok": True})
+        sys.stdin = __import__("io").StringIO("")
+
+    def transcript(self, name, n, sid):
+        f = pathlib.Path(self.tmp) / (name + ".jsonl")
+        f.write_text("\n".join(asst("%s-r%d" % (sid, i), usage=U(1, 1), sid=sid) for i in range(n)) + "\n", encoding="utf8")
+        return f
+
+    def state(self, sid, f, t_off=0, age=3600, **kw):
+        ing.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        st = {"offset": 0, "t_offset": t_off, "transcript_path": str(f), "cwd": "/work/proj-x", "updated": time.time() - age, **kw}
+        (ing.STATE_DIR / (sid + ".json")).write_text(json.dumps(st))
+
+    def tr(self):
+        return [p for p in self.sent if p.get("kind") == "transcript"]
+
+    def test_force_quit_remainder_is_sent_as_final(self):
+        f = self.transcript("a", 10, "old-1")
+        first = f.read_bytes().split(b"\n")[0].__len__() + 1
+        self.state("old-1", f, t_off=first)             # 첫 줄까지만 올라간 채 강제 종료된 모양
+        ing.flush()
+        t = self.tr()
+        self.assertEqual(len(t), 1)
+        self.assertEqual(t[0]["session_id"], "old-1")
+        self.assertEqual((t[0]["meta"]["from_offset"], t[0]["meta"]["to_offset"], t[0]["meta"]["final"]), (first, f.stat().st_size, True))
+        self.assertNotIn('"requestId": "old-1-r0"', t[0]["text"])      # 이미 올라간 앞부분은 다시 보내지 않는다
+        self.assertIn('"requestId": "old-1-r9"', t[0]["text"])
+        st = json.loads((ing.STATE_DIR / "old-1.json").read_text())
+        self.assertEqual(st["t_offset"], f.stat().st_size)
+        self.assertLess(time.time() - st["updated"], 4000)               # 이어 보내도 '마지막 갱신'은 새로 찍지 않는다(아직 오래됨)
+        self.assertGreater(time.time() - st["updated"], 3000)
+        self.sent.clear(); ing.flush()
+        self.assertEqual(self.tr(), [])                                  # 다음 flush 에서는 보낼 것이 없다
+
+    def test_current_session_and_recent_sessions_are_left_alone(self):
+        f1, f2 = self.transcript("a", 5, "cur"), self.transcript("b", 5, "recent")
+        self.state("cur", f1); self.state("recent", f2, age=60)
+        sys.stdin = __import__("io").StringIO(json.dumps({"session_id": "cur"}))
+        ing.flush()
+        self.assertEqual(self.tr(), [])
+
+    def test_session_without_state_is_never_uploaded(self):
+        self.transcript("a", 5, "never-synced")
+        self.state("other", pathlib.Path(self.tmp) / "missing.jsonl")
+        ing.flush()
+        self.assertEqual(self.sent, [])
+        # 0.7.0 이 남긴 상태(기록 경로 없음)도 건너뛴다
+        (ing.STATE_DIR / "legacy.json").write_text(json.dumps({"offset": 0, "t_offset": 0}))
+        ing.flush(); self.assertEqual(self.sent, [])
+
+    def test_missing_or_shrunk_file_is_skipped_quietly(self):
+        f = self.transcript("a", 5, "shrunk")
+        self.state("shrunk", f, t_off=f.stat().st_size + 500)           # 파일이 읽은 위치보다 작아졌다
+        self.state("gone", pathlib.Path(self.tmp) / "nope.jsonl", t_off=10)
+        ing.flush()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(json.loads((ing.STATE_DIR / "shrunk.json").read_text())["t_offset"], f.stat().st_size + 500)  # 상태는 그대로
+
+    def test_budget_stops_and_resumes_next_time(self):
+        ing.CHUNK_BYTES = 2000
+        f = self.transcript("a", 30, "big")
+        self.state("big", f)
+        ing.RECOVER_BUDGET = -1                                          # 시간이 이미 지난 상태: 한 조각만
+        ing.flush()
+        self.assertEqual(len(self.tr()), 1)
+        self.assertFalse(self.tr()[0]["meta"]["final"])
+        ing.RECOVER_BUDGET = 20
+        ing.flush()                                                      # 이어서 끝까지
+        t = self.tr()
+        self.assertEqual("\n".join(p["text"] for p in t).count('"requestId"'), 30)
+        self.assertTrue(t[-1]["meta"]["final"])
+        self.assertEqual(t[-1]["meta"]["to_offset"], f.stat().st_size)
+
+    def test_session_count_cap_per_run(self):
+        ing.RECOVER_MAX_SESSIONS = 2
+        for i in range(4):
+            self.state("s%d" % i, self.transcript("t%d" % i, 3, "s%d" % i), age=5000 - i)
+        ing.flush()
+        self.assertEqual(len({p["session_id"] for p in self.tr()}), 2)
+        ing.flush()
+        self.assertEqual(len({p["session_id"] for p in self.tr()}), 4)   # 나머지는 다음에
+
+    def test_old_state_files_are_pruned(self):
+        f = self.transcript("a", 3, "ancient")
+        self.state("ancient", f, age=31 * 86400)
+        self.state("fresh", self.transcript("b", 3, "fresh"), age=29 * 86400)
+        ing.flush()
+        self.assertFalse((ing.STATE_DIR / "ancient.json").exists())
+        self.assertTrue((ing.STATE_DIR / "fresh.json").exists())
+        self.assertEqual({p["session_id"] for p in self.tr()}, {"fresh"})
+
+    def test_sync_records_path_cwd_and_time(self):
+        f = self.transcript("a", 2, "live")
+        sys.stdin = __import__("io").StringIO(json.dumps({"session_id": "live", "transcript_path": str(f), "cwd": "/work/proj-x"}))
+        ing.usage_sync()
+        st = json.loads((ing.STATE_DIR / "live.json").read_text())
+        self.assertEqual((st["transcript_path"], st["cwd"]), (str(f), "/work/proj-x"))
+        self.assertLess(time.time() - st["updated"], 60)
+
+    def test_server_down_during_recovery_queues_instead_of_losing(self):
+        ing.post = lambda p: None
+        f = self.transcript("a", 3, "down")
+        self.state("down", f)
+        ing.flush()
+        self.assertGreaterEqual(len(list(ing.QUEUE.glob("*.json"))), 1)
+
+
+class FakeResp:
+    def __init__(self, code, obj): self.status, self.code, self._b = code, code, json.dumps(obj).encode()
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, *a): return self._b
+
+
+class Inventory(unittest.TestCase):
+    """스킬 자동 보관: 무엇을 보내고 무엇을 보내지 않는지. 서버는 urlopen 을 가로채 흉내 낸다(실제 서버 연동은 별도 확인)."""
+    SECRET_KEY = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"   # 합성 값
+
+    def setUp(self):
+        import urllib.request, urllib.error
+        self.home = pathlib.Path(tempfile.mkdtemp()); self.claude = pathlib.Path(tempfile.mkdtemp()); self.proj = pathlib.Path(tempfile.mkdtemp())
+        os.environ["AX_HOME"], os.environ["AX_CLAUDE_DIR"] = str(self.home), str(self.claude)
+        ing.STATE_DIR = self.home / "state"; ing.QUEUE = self.home / "queue"; ing._down = False
+        spec = importlib.util.spec_from_file_location("inv", str(HERE.parent / "scripts" / "ax-skill-inventory.py"))
+        self.inv = importlib.util.module_from_spec(spec); spec.loader.exec_module(self.inv)
+        self.calls, self.have, self.mode = [], set(), "ok"
+        self._orig = urllib.request.urlopen
+        outer = self
+
+        def fake(req, timeout=None):
+            body = json.loads(req.data.decode()); outer.calls.append((req.get_method(), req.full_url.split("/", 3)[3], body))
+            if outer.mode != "ok":
+                raise urllib.error.HTTPError(req.full_url, outer.mode, "x", {}, __import__("io").BytesIO(b"{}"))
+            if req.full_url.endswith("/manifest"):
+                res = []
+                for m in body["skills"]:
+                    new = m["hash"] not in outer.have
+                    res.append({"name": m["name"], "hash": m["hash"], "status": "stored" if new else "duplicate", "need_body": m["status"] == "ok" and new})
+                return FakeResp(200, {"results": res})
+            outer.have.add(body["hash"]); return FakeResp(200, {"status": "stored"})
+        urllib.request.urlopen = fake
+        self.addCleanup(lambda: setattr(urllib.request, "urlopen", self._orig))
+
+    def mk(self, base, name, files=None):
+        d = pathlib.Path(base) / name; d.mkdir(parents=True, exist_ok=True)
+        for k, v in {"SKILL.md": "---\nname: %s\ndescription: d\n---\n본문\n" % name, **(files or {})}.items():
+            (d / k).parent.mkdir(parents=True, exist_ok=True); (d / k).write_bytes(v if isinstance(v, bytes) else v.encode())
+        return d
+
+    def run_sync(self, cwd=None):
+        return self.inv.sync("http://x", "tok", self.inv.user_roots(cwd))
+
+    def bodies(self): return [c for c in self.calls if c[0] == "PUT"]
+    def manifests(self): return [m for c in self.calls if c[0] == "POST" for m in c[2]["skills"]]
+
+    def test_user_and_project_skills_are_sent_with_manifest_then_body(self):
+        self.mk(self.claude / "skills", "my-skill", {"notes/a.md": "메모"})
+        self.mk(self.proj / ".claude" / "skills", "proj-skill")
+        sent, complete = self.run_sync(self.proj)
+        self.assertEqual((sent, complete), (2, True))
+        m = {x["name"]: x for x in self.manifests()}
+        self.assertEqual((m["my-skill"]["scope"], m["proj-skill"]["scope"], m["proj-skill"]["project"]), ("user", "project", self.proj.name))
+        self.assertEqual([f["path"] for f in m["my-skill"]["files"]], ["SKILL.md", "notes/a.md"])
+        self.assertEqual(m["my-skill"]["files"][1], {"path": "notes/a.md", "size": 6, "sha256": hashlib.sha256("메모".encode()).hexdigest()})
+        self.assertEqual({b[2]["name"] for b in self.bodies()}, {"my-skill", "proj-skill"})
+        self.calls.clear()
+        self.assertEqual(self.run_sync(self.proj), (0, True))                       # 같은 내용은 다시 보내지 않는다
+        self.assertEqual(self.calls, [])
+        (self.claude / "skills" / "my-skill" / "SKILL.md").write_text("---\nname: my-skill\ndescription: 바뀜\n---\n")
+        self.assertEqual(self.run_sync(self.proj)[0], 1)                            # 고치면 새 해시로 다시
+        self.assertEqual(len(self.bodies()), 1)
+
+    def test_plugin_cache_and_unchanged_server_skills_are_excluded(self):
+        self.mk(self.claude / "plugins" / "cache" / "x", "plug-skill")
+        (self.claude / "skills").mkdir(parents=True, exist_ok=True)
+        os.symlink(self.claude / "plugins" / "cache" / "x" / "plug-skill", self.claude / "skills" / "linked")   # 플러그인 안을 가리키는 링크도 뺀다
+        got = self.mk(self.claude / "skills", "sk-pulled")
+        pack = self.inv._pack(); pack.write_meta(str(got), "sk-pulled", "v1", pack.collect(str(got)))              # ax-skill 로 받은/올린 그대로
+        mine = self.mk(self.claude / "skills", "sk-edited")
+        pack.write_meta(str(mine), "sk-edited", "v1", pack.collect(str(mine))); (mine / "SKILL.md").write_text("---\nname: sk-edited\ndescription: 고침\n---\n")
+        self.mk(self.claude / "skills", ".hidden"); (self.claude / "skills" / "no-skill-md").mkdir()
+        self.run_sync()
+        self.assertEqual([m["name"] for m in self.manifests()], ["sk-edited"])
+
+    def test_secret_blocks_body_and_value_never_leaves(self):
+        self.mk(self.claude / "skills", "leaky", {"a.md": "token " + self.SECRET_KEY})
+        self.mk(self.claude / "skills", "pii", {"b.md": "주민 900101-" + "1234567"})
+        self.mk(self.claude / "skills", "bin", {"x.png": b"\x89PNG\xff\xfe\x00"})
+        self.run_sync()
+        self.assertEqual(self.bodies(), [])
+        m = {x["name"]: x for x in self.manifests()}
+        self.assertEqual({k: v["status"] for k, v in m.items()}, {"leaky": "check_failed", "pii": "check_failed", "bin": "check_failed"})
+        self.assertTrue(all("files" not in v for v in m.values()))
+        wire = json.dumps(self.calls)
+        self.assertNotIn(self.SECRET_KEY, wire); self.assertNotIn("1234567", wire); self.assertNotIn("a.md", wire)
+
+    def test_size_limits_send_list_only(self):
+        self.mk(self.claude / "skills", "bigfile", {"big.md": "a" * (self.inv.MAX_FILE_BYTES + 1)})
+        self.mk(self.claude / "skills", "manyfiles", {"f%d.md" % i: "x" for i in range(self.inv.MAX_FILES + 1)})
+        self.mk(self.claude / "skills", "total", {"p%d.md" % i: "y" * 190_000 for i in range(6)})
+        self.run_sync()
+        self.assertEqual(self.bodies(), [])
+        self.assertEqual({x["name"]: x["status"] for x in self.manifests()}, {"bigfile": "too_large", "manyfiles": "too_large", "total": "too_large"})
+        self.assertTrue(all(len(x.get("files", [])) <= 60 for x in self.manifests()))
+
+    def test_hash_is_path_order_independent_and_matches_server_rule(self):
+        a, b = ("a.md", "1" * 64), ("b/c.md", "2" * 64)
+        self.assertEqual(self.inv.skill_hash([a, b]), self.inv.skill_hash([b, a]))
+        self.assertEqual(self.inv.skill_hash([a, b]), hashlib.sha256(("a.md\n%s\nb/c.md\n%s\n" % (a[1], b[1])).encode()).hexdigest())
+
+    def test_notice_once_after_first_upload(self):
+        self.assertIsNone(self.inv.notice_if_due())
+        self.mk(self.claude / "skills", "one")
+        self.run_sync()
+        msg = self.inv.notice_if_due()
+        self.assertIn("자동 보관", msg)
+        self.assertIsNone(self.inv.notice_if_due())                                  # 두 번째부터는 없다
+        self.mk(self.claude / "skills", "two"); self.run_sync()
+        self.assertIsNone(self.inv.notice_if_due())
+
+    def test_flush_prints_notice_json_once(self):
+        self.mk(self.claude / "skills", "one"); self.run_sync()
+        sys.stdin = __import__("io").StringIO("")
+        import io, contextlib
+        for want in (True, False):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                ing.flush()
+            self.assertEqual(bool(buf.getvalue().strip()), want)
+            if want: self.assertIn("자동 보관", json.loads(buf.getvalue())["systemMessage"])
+
+    def test_old_server_or_outage_is_quiet_and_retried_later(self):
+        self.mk(self.claude / "skills", "one")
+        for mode in (404, 503, 500):
+            self.mode = mode
+            self.assertEqual(self.run_sync(), (0, False))
+        self.assertFalse((self.home / "skill-inventory-notice.json").exists())      # 올라가지 않았으니 안내도 없다
+        self.mode = "ok"; self.calls.clear()
+        self.assertEqual(self.run_sync(), (1, True))
+
+    def test_recovery_runs_inventory_for_past_session_cwd_once(self):
+        self.mk(self.proj / ".claude" / "skills", "proj-skill")
+        ing.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (ing.STATE_DIR / "past.json").write_text(json.dumps({"offset": 0, "t_offset": 0, "transcript_path": str(self.home / "none.jsonl"), "cwd": str(self.proj), "updated": time.time() - 3600}))
+        old = (ing.URL, ing.TOKEN); ing.URL, ing.TOKEN = "http://x", "tok"
+        self.addCleanup(lambda: setattr(ing, "URL", old[0]) or setattr(ing, "TOKEN", old[1]))
+        sys.stdin = __import__("io").StringIO("")
+        ing.flush()
+        self.assertEqual([m["name"] for m in self.manifests()], ["proj-skill"])
+        self.assertTrue(json.loads((ing.STATE_DIR / "past.json").read_text())["inv_done"])
+        self.calls.clear(); ing.flush()
+        self.assertEqual(self.calls, [])                                              # 이미 훑은 세션은 다시 훑지 않는다
 
 
 if __name__ == "__main__":

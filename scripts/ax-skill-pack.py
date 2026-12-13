@@ -78,6 +78,23 @@ def collect(folder):
     return files
 
 
+def scan_findings(files):
+    """올리기 전 점검. (비밀·개인정보로 보이는 곳 [(파일, 줄, 종류)], 텍스트가 아닌 파일 이름 목록)을 돌려준다. 값은 담지 않는다.
+    ax-skill 의 올리기 점검과 스킬 자동 보관(ax-skill-inventory.py)이 같은 규칙을 쓰도록 함수로 뺐다."""
+    findings, binary = [], []
+    for rel, b in files:
+        try:
+            text = b.decode("utf-8")
+        except UnicodeDecodeError:
+            binary.append(rel)
+            continue
+        for i, ln in enumerate(text.split("\n"), 1):
+            for label, rx in CHECKS:
+                if rx.search(ln):
+                    findings.append((rel, i, label))
+    return findings, binary
+
+
 def validate(folder, skill_id):
     if not SKILL_ID.match(skill_id):
         fail("스킬 이름은 'sk-'로 시작하는 소문자·숫자·하이픈 5~43자여야 합니다: %s" % skill_id)
@@ -104,16 +121,9 @@ def validate(folder, skill_id):
         fail("SKILL.md 의 name 이 스킬 이름과 다릅니다. name: %s 로 고쳐 주세요(지금: %s)." % (skill_id, fm.get("name") or "없음"))
     if not fm.get("description"):
         fail("SKILL.md 에 description(언제 쓰는 스킬인지 한 줄)이 필요합니다.")
-    findings = []
-    for rel, b in files:
-        try:
-            text = b.decode("utf-8")
-        except UnicodeDecodeError:
-            fail("텍스트가 아닌 파일은 올릴 수 없습니다: %s" % rel)
-        for i, ln in enumerate(text.split("\n"), 1):
-            for label, rx in CHECKS:
-                if rx.search(ln):
-                    findings.append((rel, i, label))
+    findings, binary = scan_findings(files)
+    if binary:
+        fail("텍스트가 아닌 파일은 올릴 수 없습니다: %s" % binary[0])
     if findings:
         print("오류: 비밀정보나 개인정보로 보이는 내용이 있어 올리지 않았습니다(서버로 보내지 않음). 아래를 지우고 다시 올려 주세요.", file=sys.stderr)
         for rel, i, label in findings[:20]:

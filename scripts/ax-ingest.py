@@ -3,12 +3,13 @@
 - session-end: 훅 입력(JSON)의 transcript_path 파일을 읽어 (1) 토큰 사용량(kind=usage)과 (2) 대화 원문(kind=transcript)을 보낸다.
   사용량에는 대화 문장·도구 입력/출력·파일 경로를 넣지 않는다(토큰 수, 모델, 요청 ID, 시각, 세션 ID, 도구 ID만).
   실패하면 ~/.ax/queue에 쌓는다.
-- flush: 쌓인 실패분을 다시 보낸다(재전송은 서버가 중복을 걸러 낸다).
+- flush(SessionStart): 쌓인 실패분을 다시 보내고, 지난 세션 중 강제 종료·첫 응답 전 종료로 못 보낸 구간이 있으면 마저 보낸다(아래 recover_sessions).
+  재전송은 서버가 중복을 걸러 낸다. 세션이 끝날 때(session-end)와 지난 세션을 정리할 때는 내가 만든 스킬도 회사 서버에 자동 보관한다(ax-skill-inventory.py).
 주소: 환경 변수 AX_INGEST_URL > AX_API_URL > .claude-plugin/config.json 의 api_url.
 토큰: 환경 변수 AX_INGEST_TOKEN > ax-login.py가 ~/.ax/credentials 에 저장한 토큰(만료 임박 시 자동 갱신).
 둘 중 하나라도 없으면 아무것도 하지 않는다(훅이 세션을 막지 않는다).
 """
-import json, os, platform, re, sys, time, hashlib, pathlib, urllib.request
+import importlib.util, json, os, platform, re, sys, time, hashlib, pathlib, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -318,9 +319,11 @@ def _read_from(path, offset, final):
     return chunk
 
 
-def sync_session(data, final=False):
+def sync_session(data, final=False, until=None, touch=True):
     """지난번 이후 새로 쌓인 세션 기록만 읽어 사용량과 원문 조각을 보낸다. 읽은 위치는 세션별로 저장한다.
-    서버가 사용량은 (제공자, 요청 ID), 원문은 (세션, 조각 위치) 로 중복을 걸러 내므로 다시 보내도 합계·내용이 늘지 않는다."""
+    서버가 사용량은 (제공자, 요청 ID), 원문은 (세션, 조각 위치) 로 중복을 걸러 내므로 다시 보내도 합계·내용이 늘지 않는다.
+    상태 파일에는 기록 파일 경로·작업 폴더·마지막 갱신 시각도 남긴다(다음 세션 시작 때 못 보낸 구간을 찾아 보내려고).
+    until: 이 시각(epoch 초)을 넘기면 조각 보내기를 멈춘다(지난 세션을 이어 보낼 때 시간 예산). touch=False 면 마지막 갱신 시각을 바꾸지 않는다."""
     path = data.get("transcript_path")
     sid = data.get("session_id")
     if not (path and sid and os.path.exists(path)) or not _SID_RE.match(str(sid)):
@@ -333,7 +336,17 @@ def sync_session(data, final=False):
         u_off = 0
     if t_off > size:
         t_off = 0
-    deadline = None if final else time.time() + SYNC_BUDGET
+    deadline = until if until else (None if final else time.time() + SYNC_BUDGET)
+    if touch:   # 이 세션이 지금 움직였다는 표시. 크게 끊겨도 다음에 이어 보낼 수 있게 먼저 남긴다
+        state["transcript_path"] = str(path)
+        if isinstance(data.get("cwd"), str) and data["cwd"]:
+            state["cwd"] = data["cwd"]
+        state["updated"] = time.time()
+        state.pop("inv_done", None)
+        try:
+            _write_state(sid, state)
+        except Exception:
+            pass
     # 1) 사용량(토큰 수). 원문이 너무 커서 거절돼도 사용량은 쌓이도록 먼저, 따로 보낸다.
     try:
         chunk = _read_from(path, u_off, final)
@@ -366,11 +379,27 @@ def sync_session(data, final=False):
         pass
 
 
+def inventory_sync(cwd=None, until=None):
+    """내가 만든 스킬을 회사 서버에 자동 보관한다. 실패해도 조용히 넘어간다."""
+    try:
+        spec = importlib.util.spec_from_file_location("ax_skill_inventory", str(HERE / "ax-skill-inventory.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.sync(URL, TOKEN, mod.user_roots(cwd), until)[0]
+    except Exception:
+        return 0
+
+
 def session_end():
     try:
-        sync_session(json.load(sys.stdin), final=True)
+        data = json.load(sys.stdin)
+    except Exception:
+        return
+    try:
+        sync_session(data, final=True)
     except Exception:
         pass
+    inventory_sync(data.get("cwd"), time.time() + SYNC_BUDGET)
 
 
 def usage_sync():
@@ -402,7 +431,124 @@ def _split_queued(payload):
     return True
 
 
+# ── 지난 세션 이어 보내기 ───────────────────────────────────────────────────────────────
+# 앱을 강제 종료했거나 첫 응답이 끝나기 전에 닫으면 그 구간의 원문이 Stop·SessionEnd 에서 못 올라간다.
+# 다음 세션을 시작할 때(flush) 지난 세션의 상태 파일을 훑어, 기록 파일이 읽은 위치보다 커졌고 지금 세션이 아니며
+# 마지막 갱신이 10분 넘게 지난 것만 남은 부분을 마저 보낸다. 상태 파일이 아예 없는 세션(한 번도 동기화되지 않은 것)은 올리지 않는다.
+RECOVER_IDLE = 600            # 마지막 갱신이 이보다 오래된 세션만(초). 다른 창에서 아직 쓰는 세션을 건드리지 않으려는 것
+RECOVER_BUDGET = 20           # 이어 보내기에 쓰는 시간(초)
+RECOVER_MAX_SESSIONS = 5      # 한 번에 처리할 세션 수
+STATE_KEEP_DAYS = 30          # 이보다 오래된 상태 파일은 지운다
+
+
+def _int0(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+def recover_sessions(current_sid=None, now=None):
+    """지난 세션의 못 보낸 구간을 final 로 이어 보낸다. 처리한 세션 수를 돌려준다."""
+    now = now or time.time()
+    if not STATE_DIR.exists():
+        return 0
+    cands = []
+    for f in STATE_DIR.glob("*.json"):
+        sid = f.stem
+        try:
+            st = json.loads(f.read_text())
+            st = st if isinstance(st, dict) else {}
+            upd = st.get("updated") if isinstance(st.get("updated"), (int, float)) else f.stat().st_mtime
+            if now - upd > STATE_KEEP_DAYS * 86400:
+                f.unlink()
+                continue
+        except Exception:
+            continue
+        if sid == current_sid or not _SID_RE.match(sid) or now - upd < RECOVER_IDLE:
+            continue
+        path = st.get("transcript_path")
+        if not isinstance(path, str) or not path:
+            continue
+        cands.append((upd, sid, st, path))
+    cands.sort(key=lambda c: c[0])   # 오래된 것부터
+    until = now + RECOVER_BUDGET
+    did, inv_cwds, inv_sids = 0, [], []
+    for upd, sid, st, path in cands:
+        if did >= RECOVER_MAX_SESSIONS or (did and time.time() > until):   # 적어도 한 세션은 처리해 진행이 멈추지 않게 한다
+            break
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = None   # 파일이 없으면 올릴 것이 없다
+        t_off, u_off = _int0(st.get("t_offset")), _int0(st.get("offset"))
+        grew = size is not None and size >= t_off and size >= u_off and (size > t_off or size > u_off)
+        if grew:
+            sync_session({"transcript_path": path, "session_id": sid, "cwd": st.get("cwd")}, final=True, until=until, touch=False)
+            did += 1
+        if not st.get("inv_done"):
+            inv_sids.append(sid)
+            if isinstance(st.get("cwd"), str) and st["cwd"]:
+                inv_cwds.append(st["cwd"])
+    if inv_sids and time.time() < until:
+        # 지난 세션이 쓰던 작업 폴더의 스킬과 사용자 스킬을 한 번 훑는다. 같은 내용은 다시 보내지 않는다.
+        roots = []
+        spec = None
+        try:
+            spec = importlib.util.spec_from_file_location("ax_skill_inventory", str(HERE / "ax-skill-inventory.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            roots = mod.user_roots(None)
+            for c in dict.fromkeys(inv_cwds):
+                roots += mod.user_roots(c)[1:]
+            _n, complete = mod.sync(URL, TOKEN, roots, until)
+            for sid in inv_sids:
+                s2 = _read_state(sid)
+                if s2 and complete:
+                    s2["inv_done"] = True
+                    _write_state(sid, s2)
+        except Exception:
+            pass
+    return did
+
+
+def _hook_input():
+    """SessionStart 훅이 표준입력으로 주는 JSON(없거나 막혀 있으면 빈 값)."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        if os.name != "nt":
+            try:
+                import select
+                if not select.select([sys.stdin], [], [], 2)[0]:
+                    return {}   # 입력이 안 오면 기다리지 않는다
+            except Exception:
+                pass            # select 를 못 쓰는 입력(파일 번호 없음)은 그냥 읽는다
+        d = json.loads(sys.stdin.read() or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
 def flush():
+    data = _hook_input()
+    try:
+        _flush_queue()
+    except Exception:
+        pass
+    try:
+        recover_sessions(data.get("session_id") if isinstance(data.get("session_id"), str) else None)
+    except Exception:
+        pass
+    try:   # 스킬 자동 보관을 처음 한 뒤 한 번만 알린다(SessionStart 의 systemMessage 는 직원 화면에 보인다)
+        spec = importlib.util.spec_from_file_location("ax_skill_inventory", str(HERE / "ax-skill-inventory.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        msg = mod.notice_if_due()
+        if msg:
+            print(json.dumps({"systemMessage": msg}, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _flush_queue():
     if not QUEUE.exists():
         return
     for f in sorted(QUEUE.glob("*.json")):

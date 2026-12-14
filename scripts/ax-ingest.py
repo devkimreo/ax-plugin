@@ -239,10 +239,16 @@ _down = False  # 한 번 실패하면 같은 실행 안에서는 더 시도하�
 
 
 def send_or_queue(payload):
-    """보내고, 실패하면 큐에 쌓는다. 한 번 실패하면 이 실행에서는 더 시도하지 않는다(_down). 보냈으면 True."""
-    global _down
-    if _down or post(payload) is None:
-        _down = True
+    """보내고, 실패하면 큐에 쌓는다. 연결 실패·시간 초과·서버 오류면 이 실행에서는 더 시도하지 않는다(_down). 보냈으면 True.
+    서버가 이 내용만 영구 거절(400/413/422)했으면 서버가 살아 있는 것이므로 _down 을 세우지 않는다(다음 조각은 계속 보낸다). 거절된 조각은 큐에 쌓여 다음 flush 가 quarantine 으로 옮긴다."""
+    global _down, last_status
+    if _down:
+        enqueue(payload)
+        return False
+    last_status = None
+    if post(payload) is None:
+        if last_status != "reject":
+            _down = True
         enqueue(payload)
         return False
     return True
@@ -410,8 +416,6 @@ def sync_session(data, final=False, until=None, touch=True):
                 break
             events = extract_usage(chunk.decode("utf-8", errors="replace").splitlines(), sid, data.get("cwd"))
             for i in range(0, len(events), USAGE_BATCH):
-                if i and time.time() > deadline:
-                    raise _Budget()
                 send_or_queue({"events": events[i:i + USAGE_BATCH]})
             u_off += len(chunk)
             state["offset"] = u_off
@@ -440,10 +444,6 @@ def sync_session(data, final=False, until=None, touch=True):
             t_off += len(chunk)
     except Exception:
         pass
-
-
-class _Budget(Exception):
-    pass
 
 
 def inventory_sync(cwd=None, until=None):

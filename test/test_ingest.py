@@ -317,6 +317,41 @@ class T(unittest.TestCase):
             self.assertEqual(len(calls), 1)                                 # 첫 실패 뒤로는 서버를 부르지 않는다(0.7.2: 남은 것은 읽은 위치를 남겨 다음에 보낸다)
             self.assertEqual(len(list(ing.QUEUE.glob("*.json"))), 2)   # 사용량 1개 + 원문 첫 조각 1개만 큐에 쌓고 멈춘다
 
+    def test_permanent_reject_does_not_stop_later_chunks(self):
+        # 한 조각이 영구 거절(400)돼도 서버는 살아 있다: 다음 조각은 계속 보내고, 거절된 조각만 큐에 쌓는다
+        sent = []
+        def fake(p):
+            sent.append(p)
+            if len(sent) == 1:
+                ing.last_status = "reject"; return None
+            ing.last_status = "ok"; return {"ok": True}
+        ing.post = fake
+        ing.CHUNK_BYTES = 2000
+        with tempfile.TemporaryDirectory() as q:
+            ing.QUEUE = pathlib.Path(q) / "queue"
+            f = pathlib.Path(q) / "t.jsonl"
+            f.write_text("\n".join(asst("r%d" % i, usage=U(1, 1)) for i in range(30)) + "\n", encoding="utf8")
+            sys.stdin = self._hook(f); ing.usage_sync()
+            self.assertFalse(ing._down)
+            self.assertGreater(len(sent), 3)                                 # 첫 거절 뒤에도 계속 보냈다
+            self.assertEqual(len(list(ing.QUEUE.glob("*.json"))), 1)         # 거절된 것만 큐에
+
+    def test_slow_server_usage_offset_advances_past_budget(self):
+        # 마감이 지나도 사용량 창은 끝까지 처리해(나머지는 큐) 읽은 위치가 전진한다: 같은 창을 영원히 다시 보내지 않는다
+        sent = []
+        ing.post = lambda p: (sent.append(p) or None)
+        ing.USAGE_BATCH = 2
+        ing.SYNC_BUDGET = -1
+        with tempfile.TemporaryDirectory() as q:
+            ing.QUEUE = pathlib.Path(q) / "queue"
+            f = pathlib.Path(q) / "t.jsonl"
+            f.write_text("\n".join(asst("r%d" % i, usage=U(1, 1)) for i in range(10)) + "\n", encoding="utf8")
+            try:
+                sys.stdin = self._hook(f); ing.usage_sync()
+            finally:
+                ing.USAGE_BATCH, ing.SYNC_BUDGET = 200, 20
+            self.assertEqual(ing._read_state(SID).get("offset"), f.stat().st_size)
+
     def test_flush_splits_oversized_queued_transcript(self):
         sent = []
         ing.post = lambda p: (sent.append(p) or {"ok": True})

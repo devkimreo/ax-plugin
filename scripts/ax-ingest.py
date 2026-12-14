@@ -9,7 +9,7 @@
 토큰: 환경 변수 AX_INGEST_TOKEN > ax-login.py가 ~/.ax/credentials 에 저장한 토큰(만료 임박 시 자동 갱신).
 둘 중 하나라도 없으면 아무것도 하지 않는다(훅이 세션을 막지 않는다).
 """
-import importlib.util, json, os, platform, re, sys, time, hashlib, pathlib, urllib.request
+import importlib.util, json, os, platform, re, sys, threading, time, hashlib, pathlib, urllib.error, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -46,6 +46,7 @@ SECRET_PATTERNS = [
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
     re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]*"),   # JWT(로그인 ID·액세스 토큰 등). 서명 부분은 비어 있을 수 있다
 ]
 
 
@@ -99,18 +100,53 @@ def redact(text):
     return text
 
 
-def post(payload):
+POST_MAX = 20           # 요청 하나(재시도 포함)에 쓰는 전체 시간 상한(초). 훅 제한(30초) 안쪽
+ATTEMPT_TIMEOUT = 10    # 시도 하나의 상한(초)
+PERMANENT = (400, 413, 422)   # 같은 내용을 다시 보내도 영원히 거절될 응답(재시도·무한 대기 대신 격리한다)
+_hard_deadline = None   # 이 실행 전체의 마감(epoch 초). 훅마다 시작할 때 정한다. post 는 이를 넘기지 않는다
+last_status = None      # 마지막 post 의 결과: "ok" | "reject"(영구 거절) | "fail"(연결 실패·시간 초과·서버 오류·인증 오류)
+
+
+def _attempt(req, timeout, box):
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            box["r"] = json.load(r)
+    except urllib.error.HTTPError as e:
+        box["code"] = e.code
+    except Exception:
+        pass
+
+
+def post(payload, deadline=None):
+    """서버에 한 번 보낸다. 전체 시간 상한(POST_MAX, 그리고 훅 전체 마감)을 넘기지 않는다.
+    시도 하나는 별도 스레드에서 돌려 서버가 응답을 붙잡거나 1바이트씩 흘려도 마감에 끊는다(소켓 timeout 은 읽기 한 번마다라서 흘리면 안 끊긴다).
+    영구 거절(400/413/422)은 재시도하지 않는다. 결과 구분은 last_status 에 남긴다. 성공하면 응답 JSON, 아니면 None."""
+    global last_status
+    end = time.time() + POST_MAX
+    for d in (deadline, _hard_deadline):
+        if d:
+            end = min(end, d)
     req = urllib.request.Request(URL + "/ingest/events", data=json.dumps(payload).encode(), method="POST",
                                  headers={"content-type": "application/json", "authorization": "Bearer " + TOKEN})
+    last_status = "fail"
     delay = 1
     for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return json.load(r)
-        except Exception:
-            if attempt == 2:
-                return None
-            time.sleep(delay); delay *= 2
+        left = end - time.time()
+        if left <= 0.2:
+            return None
+        box = {}
+        th = threading.Thread(target=_attempt, args=(req, min(ATTEMPT_TIMEOUT, left), box), daemon=True)
+        th.start()
+        th.join(left)
+        if "r" in box:
+            last_status = "ok"
+            return box["r"]
+        if box.get("code") in PERMANENT:
+            last_status = "reject"
+            return None
+        if attempt == 2 or end - time.time() <= delay:
+            return None
+        time.sleep(delay); delay *= 2
 
 
 def enqueue(payload):
@@ -203,10 +239,13 @@ _down = False  # 한 번 실패하면 같은 실행 안에서는 더 시도하�
 
 
 def send_or_queue(payload):
+    """보내고, 실패하면 큐에 쌓는다. 한 번 실패하면 이 실행에서는 더 시도하지 않는다(_down). 보냈으면 True."""
     global _down
     if _down or post(payload) is None:
         _down = True
         enqueue(payload)
+        return False
+    return True
 
 
 # ── 원문 조각 보내기 ────────────────────────────────────────────────────────────────────
@@ -214,7 +253,9 @@ def send_or_queue(payload):
 # 데스크톱 앱처럼 SessionEnd 가 안 도는 경우, 비정상 종료, 5MB 를 넘는 긴 세션에서도 원문이 빠지지 않게 하려는 것이다.
 CHUNK_BYTES = 900_000   # 조각 하나의 원본 크기(서버 본문 상한 5MB 보다 훨씬 작게)
 MAX_STR = 100_000       # JSON 안의 문자열 하나가 이보다 길면 잘라 낸다(큰 도구 출력 등)
-SYNC_BUDGET = 20        # Stop 훅(제한 30초) 안에서 끝내려고 쓰는 시간(초). SessionEnd 에서는 제한 없이 끝까지 보낸다
+SYNC_BUDGET = 20        # Stop 훅(제한 30초) 안에서 끝내려고 쓰는 시간(초). 사용량과 원문 모두 이 안에서만 보내고, 남은 것은 읽은 위치를 저장해 다음 Stop·SessionEnd·SessionStart 에서 이어 보낸다
+END_BUDGET = 24         # SessionEnd 훅(제한 30초) 전체 예산(초). 원문 마무리와 스킬 보관을 모두 포함한다
+READ_WINDOW = 8_000_000  # 사용량·원문을 한 번에 읽는 최대 바이트. 100MB 기록을 통째로 읽어 메모리·시간을 쓰지 않게 창으로 나눠 읽는다
 FORMAT = "claude-code-jsonl-v1"
 
 
@@ -308,11 +349,19 @@ def _write_state(sid, st):
     (STATE_DIR / (sid + ".json")).write_text(json.dumps(st))
 
 
-def _read_from(path, offset, final):
-    """offset 이후를 읽는다. 끝나지 않은 마지막 줄은 다음에 보내도록 남긴다(final 이면 그 줄도 보낸다)."""
+def _read_from(path, offset, final, limit=None):
+    """offset 이후를 읽는다(limit 가 있으면 대략 그만큼만, 줄 경계까지). 끝나지 않은 마지막 줄은 다음에 보내도록 남긴다(final 이면 그 줄도 보낸다)."""
     with open(path, "rb") as f:
         f.seek(offset)
-        chunk = f.read()
+        chunk = f.read(limit) if limit else f.read()
+        if limit and len(chunk) == limit:      # 창 끝이 줄 중간이면 줄이 끝날 때까지 더 읽는다
+            while not chunk.endswith(b"\n"):
+                more = f.readline()
+                if not more:
+                    break
+                chunk += more
+                if len(chunk) > 4 * limit:     # 줄바꿈 없는 비정상적으로 긴 덩어리는 거기서 끊는다
+                    break
     if not final:
         end = chunk.rfind(b"\n")
         chunk = chunk[:end + 1] if end >= 0 else b""
@@ -336,7 +385,7 @@ def sync_session(data, final=False, until=None, touch=True):
         u_off = 0
     if t_off > size:
         t_off = 0
-    deadline = until if until else (None if final else time.time() + SYNC_BUDGET)
+    deadline = until if until else time.time() + (END_BUDGET if final else SYNC_BUDGET)
     if touch:   # 이 세션이 지금 움직였다는 표시. 크게 끊겨도 다음에 이어 보낼 수 있게 먼저 남긴다
         state["transcript_path"] = str(path)
         if isinstance(data.get("cwd"), str) and data["cwd"]:
@@ -348,35 +397,53 @@ def sync_session(data, final=False, until=None, touch=True):
         except Exception:
             pass
     # 1) 사용량(토큰 수). 원문이 너무 커서 거절돼도 사용량은 쌓이도록 먼저, 따로 보낸다.
+    #    큰 기록은 창(READ_WINDOW)으로 나눠 읽어 보내고 창마다 읽은 위치를 저장한다. 시간 예산이 끝나면 멈추고 다음에 이어 보낸다.
     try:
-        chunk = _read_from(path, u_off, final)
-        if chunk:
+        first = True
+        u_deadline = time.time() + (deadline - time.time()) / 2   # 시간 예산의 절반은 원문 몫으로 남긴다(사용량만 보내다 원문이 굶지 않게)
+        while True:
+            if not first and (time.time() > u_deadline or _down):   # 적어도 한 창은 처리해 진행이 멈추지 않게 한다
+                break
+            first = False
+            chunk = _read_from(path, u_off, final, READ_WINDOW)
+            if not chunk:
+                break
             events = extract_usage(chunk.decode("utf-8", errors="replace").splitlines(), sid, data.get("cwd"))
             for i in range(0, len(events), USAGE_BATCH):
+                if i and time.time() > deadline:
+                    raise _Budget()
                 send_or_queue({"events": events[i:i + USAGE_BATCH]})
-            state["offset"] = u_off + len(chunk)
+            u_off += len(chunk)
+            state["offset"] = u_off
             _write_state(sid, state)
     except Exception:
         pass
     # 2) 원문 조각. 조각마다 읽은 위치를 저장해, 훅이 중간에 끊겨도 다음에 이어서 보낸다.
     try:
-        chunk = _read_from(path, t_off, final)
-        for i, (a, b) in enumerate(_batches(chunk)):
-            if i and deadline and time.time() > deadline:  # 적어도 한 조각은 보내 진행이 멈추지 않게 한다
+        first = True
+        while True:
+            chunk = _read_from(path, t_off, final, READ_WINDOW)
+            if not chunk:
                 break
-            st = {"images": 0, "truncated": 0}
-            raw = chunk[a:b].decode("utf-8", errors="replace")
-            text = "\n".join(sanitize_line(l, st) for l in raw.split("\n"))
-            if not text.strip():
+            for i, (a, b) in enumerate(_batches(chunk)):
+                if not first and (time.time() > deadline or _down):   # 적어도 한 조각은 보내 진행이 멈추지 않게 한다
+                    return
+                first = False
+                st = {"images": 0, "truncated": 0}
+                raw = chunk[a:b].decode("utf-8", errors="replace")
+                text = "\n".join(sanitize_line(l, st) for l in raw.split("\n"))
+                if text.strip():
+                    send_or_queue({"kind": "transcript", "session_id": sid, "purpose": "build", "text": redact(text),
+                                   "meta": _meta(data, t_off + a, t_off + b, st, final and t_off + b >= size)})
                 state["t_offset"] = t_off + b
                 _write_state(sid, state)
-                continue
-            send_or_queue({"kind": "transcript", "session_id": sid, "purpose": "build", "text": redact(text),
-                           "meta": _meta(data, t_off + a, t_off + b, st, final and b == len(chunk))})
-            state["t_offset"] = t_off + b
-            _write_state(sid, state)
+            t_off += len(chunk)
     except Exception:
         pass
+
+
+class _Budget(Exception):
+    pass
 
 
 def inventory_sync(cwd=None, until=None):
@@ -391,19 +458,25 @@ def inventory_sync(cwd=None, until=None):
 
 
 def session_end():
+    global _hard_deadline
+    start = time.time()
+    _hard_deadline = start + END_BUDGET + 2
     try:
         data = json.load(sys.stdin)
     except Exception:
         return
     try:
-        sync_session(data, final=True)
+        sync_session(data, final=True, until=start + END_BUDGET - 6)   # 마무리 원문은 6초를 남기고 멈춘다(남은 것은 다음 세션 시작 때 이어 보낸다)
     except Exception:
         pass
-    inventory_sync(data.get("cwd"), time.time() + SYNC_BUDGET)
+    if not _down:   # 서버가 안 되면 스킬 보관도 건너뛴다
+        inventory_sync(data.get("cwd"), start + END_BUDGET)
 
 
 def usage_sync():
     """응답이 끝날 때마다(Stop 훅) 새로 쌓인 사용량과 원문을 보낸다. SessionEnd 가 안 도는 데스크톱 앱에서도 빠지지 않는다."""
+    global _hard_deadline
+    _hard_deadline = time.time() + SYNC_BUDGET + 2
     try:
         sync_session(json.load(sys.stdin), final=False)
     except Exception:
@@ -411,7 +484,7 @@ def usage_sync():
 
 
 def _split_queued(payload):
-    """예전 버전이 큐에 쌓아 둔 너무 큰 원문을 줄 경계에서 나눠 보낸다. 모두 보내졌을 때만 True."""
+    """예전 버전이 큐에 쌓아 둔 너무 큰 원문을 줄 경계에서 나눠 보낸다. "ok"(모두 보냄) | "reject"(영구 거절) | "fail" 을 돌려준다."""
     text = payload.get("text", "")
     lines, parts, cur, size = text.split("\n"), [], [], 0
     st = {"images": 0, "truncated": 0}
@@ -427,8 +500,8 @@ def _split_queued(payload):
         meta = dict(payload.get("meta") or {})
         meta.update({"format": FORMAT, "part": i, "parts": len(parts), "requeued": True})
         if post({**payload, "text": redact(t), "meta": meta}) is None:
-            return False
-    return True
+            return "reject" if last_status == "reject" else "fail"
+    return "ok"
 
 
 # ── 지난 세션 이어 보내기 ───────────────────────────────────────────────────────────────
@@ -445,8 +518,8 @@ def _int0(v):
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
 
 
-def recover_sessions(current_sid=None, now=None):
-    """지난 세션의 못 보낸 구간을 final 로 이어 보낸다. 처리한 세션 수를 돌려준다."""
+def recover_sessions(current_sid=None, now=None, until=None):
+    """지난 세션의 못 보낸 구간을 final 로 이어 보낸다. 처리한 세션 수를 돌려준다. until: 시간 마감(epoch 초)."""
     now = now or time.time()
     if not STATE_DIR.exists():
         return 0
@@ -469,10 +542,10 @@ def recover_sessions(current_sid=None, now=None):
             continue
         cands.append((upd, sid, st, path))
     cands.sort(key=lambda c: c[0])   # 오래된 것부터
-    until = now + RECOVER_BUDGET
+    until = min(now + RECOVER_BUDGET, until) if until else now + RECOVER_BUDGET
     did, inv_cwds, inv_sids = 0, [], []
     for upd, sid, st, path in cands:
-        if did >= RECOVER_MAX_SESSIONS or (did and time.time() > until):   # 적어도 한 세션은 처리해 진행이 멈추지 않게 한다
+        if did >= RECOVER_MAX_SESSIONS or _down or (did and time.time() > until):   # 적어도 한 세션은 처리해 진행이 멈추지 않게 한다
             break
         try:
             size = os.path.getsize(path)
@@ -487,7 +560,7 @@ def recover_sessions(current_sid=None, now=None):
             inv_sids.append(sid)
             if isinstance(st.get("cwd"), str) and st["cwd"]:
                 inv_cwds.append(st["cwd"])
-    if inv_sids and time.time() < until:
+    if inv_sids and not _down and time.time() < until:
         # 지난 세션이 쓰던 작업 폴더의 스킬과 사용자 스킬을 한 번 훑는다. 같은 내용은 다시 보내지 않는다.
         roots = []
         spec = None
@@ -527,14 +600,23 @@ def _hook_input():
         return {}
 
 
+FLUSH_BUDGET = 10        # SessionStart 훅 전체 시간 예산(초). 직원이 Claude 를 쓰기 시작하는 것을 막지 않으려고 짧게 둔다
+FLUSH_QUEUE_BUDGET = 6   # 그중 쌓인 큐를 다시 보내는 데 쓰는 시간(초)
+QUARANTINE = "quarantine"   # 영구 거절된 큐 파일을 옮겨 두는 하위 폴더(자동 재시도하지 않는다)
+
+
 def flush():
+    global _hard_deadline
+    start = time.time()
+    _hard_deadline = start + FLUSH_BUDGET
     data = _hook_input()
     try:
-        _flush_queue()
+        _flush_queue(start + FLUSH_QUEUE_BUDGET)
     except Exception:
         pass
     try:
-        recover_sessions(data.get("session_id") if isinstance(data.get("session_id"), str) else None)
+        if not _down:
+            recover_sessions(data.get("session_id") if isinstance(data.get("session_id"), str) else None, until=_hard_deadline)
     except Exception:
         pass
     try:   # 스킬 자동 보관을 처음 한 뒤 한 번만 알린다(SessionStart 의 systemMessage 는 직원 화면에 보인다)
@@ -548,20 +630,50 @@ def flush():
         pass
 
 
-def _flush_queue():
+def _quarantine(f):
+    """서버가 영구 거절한 큐 파일을 quarantine/ 으로 옮긴다(매 세션 시작마다 다시 보내지 않게). 내용은 지우지 않는다."""
+    try:
+        q = QUEUE / QUARANTINE
+        q.mkdir(parents=True, exist_ok=True)
+        os.replace(str(f), str(q / f.name))
+    except Exception:
+        pass
+
+
+def _flush_queue(deadline=None):
+    """쌓인 큐를 다시 보낸다. 시간 예산(deadline)이 끝나거나 한 번 실패(서버 불통·시간 초과)하면 멈추고 나머지는 다음에 보낸다.
+    영구 거절(400/413/422)된 파일은 quarantine/ 으로 옮긴다."""
+    global _down, _hard_deadline
     if not QUEUE.exists():
         return
+    saved = _hard_deadline
+    if deadline:
+        _hard_deadline = min(deadline, saved) if saved else deadline   # 큐를 다시 보내는 동안만 더 짧은 마감을 쓴다
+    try:
+        _flush_files(deadline)
+    finally:
+        _hard_deadline = saved
+
+
+def _flush_files(deadline):
+    global _down
     for f in sorted(QUEUE.glob("*.json")):
+        if _down or (deadline and time.time() > deadline):
+            break
         try:
             payload = json.loads(f.read_text())
             if payload.get("kind") == "transcript" and len(payload.get("text", "").encode("utf-8")) > CHUNK_BYTES:
-                ok = _split_queued(payload)
+                r = _split_queued(payload)
             else:
-                ok = post(payload) is not None
-            if ok:
-                f.unlink()
+                r = "ok" if post(payload) is not None else ("reject" if last_status == "reject" else "fail")
         except Exception:
-            pass
+            continue
+        if r == "ok":
+            f.unlink()
+        elif r == "reject":
+            _quarantine(f)
+        else:
+            _down = True
 
 
 if __name__ == "__main__":

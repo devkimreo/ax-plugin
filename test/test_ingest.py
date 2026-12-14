@@ -314,8 +314,8 @@ class T(unittest.TestCase):
             f = pathlib.Path(q) / "t.jsonl"
             f.write_text("\n".join(asst("r%d" % i, usage=U(1, 1)) for i in range(30)) + "\n", encoding="utf8")
             sys.stdin = self._hook(f); ing.usage_sync()
-            self.assertEqual(len(calls), 1)                                 # 첫 실패 뒤로는 서버를 부르지 않고 큐에만 쌓는다
-            self.assertGreater(len(list(ing.QUEUE.glob("*.json"))), 3)
+            self.assertEqual(len(calls), 1)                                 # 첫 실패 뒤로는 서버를 부르지 않는다(0.7.2: 남은 것은 읽은 위치를 남겨 다음에 보낸다)
+            self.assertEqual(len(list(ing.QUEUE.glob("*.json"))), 2)   # 사용량 1개 + 원문 첫 조각 1개만 큐에 쌓고 멈춘다
 
     def test_flush_splits_oversized_queued_transcript(self):
         sent = []

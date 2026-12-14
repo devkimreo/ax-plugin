@@ -1,7 +1,7 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run-py.sh\" ax-ingest.py flush" } ] }
+      { "hooks": [ { "type": "command", "timeout": 15, "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run-py.sh\" ax-ingest.py flush" } ] }
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "timeout": 30, "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/run-py.sh\" ax-ingest.py usage-sync" } ] }

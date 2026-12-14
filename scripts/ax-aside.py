@@ -108,6 +108,7 @@ def entry_state(cfg, name):
 def cmd_check():
     ok = True
     any_reg = False
+    broken = False
     b = find_aside()
     if not b:
         print("[필요] Aside CLI를 찾지 못했습니다. Aside 앱을 설치하고 CLI 설치를 마친 뒤 다시 실행하세요.")
@@ -117,7 +118,7 @@ def cmd_check():
     for label, path in (("Claude Code", claude_json()), ("Claude 데스크톱 앱", desktop_cfg())):
         cfg, err = load(path)
         if cfg is None:
-            print("[주의] %s 설정 파일을 %s: %s" % (label, err, path)); ok = False; continue
+            print("[주의] %s 설정 파일을 %s: %s" % (label, err, path)); ok = False; broken = True; continue
         st = {n: entry_state(cfg, n) for n in SERVERS}
         print("[확인] %s: aside=%s, aside-computer=%s" % (label, st["aside"], st["aside-computer"]))
         any_reg = any_reg or st["aside"] == "등록됨"
@@ -136,7 +137,10 @@ def cmd_check():
         ok = False
     print("[안내] 컴퓨터 사용·맥락 인식은 사람이 Aside 설정에서 직접 켭니다. 이 도구는 바꾸지 않습니다.")
     if not ok:
-        print("→ 연결이 덜 됐습니다. register 로 등록하세요.")
+        if broken:
+            print("→ 설정 파일을 읽지 못했습니다. register 는 깨진 파일을 건드리지 않고 멈춥니다. 위에 적힌 파일을 먼저 고치거나(또는 백업해 두고 지운 뒤) 다시 실행하세요.")
+        else:
+            print("→ 연결이 덜 됐습니다. register 로 등록하세요.")
     return 0 if ok else 1
 
 

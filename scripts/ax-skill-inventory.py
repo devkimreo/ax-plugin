@@ -117,11 +117,19 @@ def describe(folder, scope, project, pack):
             "body": {"name": name, "hash": h, "files": [{"path": r, "content_base64": base64.b64encode(b).decode()} for r, b in files]}}
 
 
+_deadline = None   # sync() 가 정한 마감(epoch 초). 요청 하나의 timeout 이 이를 넘지 않게 한다(SessionEnd 전체 예산 안에서 끝내려고)
+
+
 def _call(url, token, method, path, payload):
+    t = 10
+    if _deadline:
+        t = min(10, _deadline - time.time())
+        if t <= 0.2:
+            return None, {}
     req = urllib.request.Request(url + path, data=json.dumps(payload).encode(), method=method,
                                  headers={"content-type": "application/json", "authorization": "Bearer " + token})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=t) as r:
             return r.status, json.load(r)
     except urllib.error.HTTPError as e:
         try:
@@ -142,6 +150,8 @@ def _load(path):
 
 def sync(url, token, roots, deadline=None):
     """roots 의 스킬을 서버와 맞춘다. (처리한 스킬 수, 끝까지 마쳤는지)를 돌려준다. 처음 처리하면 안내 표시 파일을 만든다."""
+    global _deadline
+    _deadline = deadline
     pack = _pack()
     cache_path = home() / "skill-inventory.json"
     cache = _load(cache_path)
